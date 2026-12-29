@@ -20,6 +20,7 @@ members = [
     "core/catplay_plist_macros",
 
     "c2a/catplay_c2a",
+    "c2a/catplay_picker",
     "c2a/catplay_cache",
     "c2a/catplay_encoder",
     "c2a/catplay_decoder",

@@ -54,6 +54,14 @@ pub enum RenderOp {
         font_size_pt: f32,
         color: u32, // 0xRRGGBBAA
     },
+
+    FillRoundedRect {
+        rect: UiRect,
+        radius_dp: f32,
+        rgba: u32, // 0xRRGGBBAA
+        border_rgba: Option<u32>,
+        border_dp: f32,
+    },
 }
 
 impl fmt::Debug for RenderOp {
@@ -95,6 +103,20 @@ impl fmt::Debug for RenderOp {
                 .finish(),
             Self::ReleaseAsset { id } => f.debug_struct("ReleaseAsset").field("id", id).finish(),
             Self::ReleaseFont { id } => f.debug_struct("ReleaseFont").field("id", id).finish(),
+            Self::FillRoundedRect {
+                rect,
+                radius_dp,
+                rgba,
+                border_rgba,
+                border_dp,
+            } => f
+                .debug_struct("FillRoundedRect")
+                .field("rect", rect)
+                .field("radius_dp", radius_dp)
+                .field("rgba", rgba)
+                .field("border_rgba", border_rgba)
+                .field("border_dp", border_dp)
+                .finish(),
         }
     }
 }
@@ -207,7 +229,9 @@ impl Renderer {
                         .assets
                         .load_font_scale((*font_id).clone(), px.round() as _)?;
 
-                    self.fb.set_pen_color(*color);
+                    // `color` is 0xRRGGBBAA; Surface::blend_pixel expects 0x00BBGGRR (LE [R, G, B, A]).
+                    let [r, g, b, _a] = color.to_be_bytes();
+                    self.fb.set_pen_color(((b as u32) << 16) | ((g as u32) << 8) | (r as u32));
 
                     let (mut pen_x, baseline_y) = match rect.anchor {
                         Anchor::BaselineLeft => (rx as f32, ry as f32),
@@ -236,6 +260,19 @@ impl Renderer {
                 }
                 RenderOp::ReleaseAsset { id } => self.assets.release_img(id),
                 RenderOp::ReleaseFont { id } => self.assets.release_font(id),
+                RenderOp::FillRoundedRect {
+                    rect,
+                    radius_dp,
+                    rgba,
+                    border_rgba,
+                    border_dp,
+                } => {
+                    let r = resolve_rect(*rect, self.fb.width, self.fb.height, self.dpi);
+                    let radius_px = (*radius_dp * self.dpi / 160.0).max(0.0);
+                    let border_px = (*border_dp * self.dpi / 160.0).max(0.0);
+                    self.fb.fill_rounded_rect(r, radius_px, *rgba, *border_rgba, border_px);
+                    self.fb.add_dirty(r);
+                }
             }
 
             warn!("Finished OP {op:?} in {:?}", Instant::now() - start);

@@ -6,9 +6,11 @@ use crate::{
 use catplay_carplay::{
     carplay_rx::AirPlayReceiverHandleRef,
     carplay_tx::TeardownGuard,
+    msg::{CommandHidSendReport, HidDevice},
     screen::tx::{ScreenTransmitError, ScreenTransmitProxy, ScreenTransmitSink},
     video::EncodedVideoFrame,
 };
+use catplay_carplay_rx_gadget::WirelessControlCmd;
 use catplay_util::{
     Deadline, EventReconciler, EventSleeper, EventToken, deadline, deadline_after, event_select, futures_xordered::FuturesOrdered, mpsc,
 };
@@ -49,13 +51,21 @@ pub struct OverlayManager {
 }
 
 impl OverlayManager {
-    pub fn new(width: u32, height: u32, fps: u32, dpi: f32, persist_dir: Option<PathBuf>) -> Self {
+    pub fn new(
+        width: u32,
+        height: u32,
+        fps: u32,
+        dpi: f32,
+        persist_dir: Option<PathBuf>,
+        bt_name: String,
+        bt_control_tx: Option<mpsc::UnboundedSender<WirelessControlCmd>>,
+    ) -> Self {
         Self {
             width,
             height,
             fps,
             dpi,
-            persist_dir,
+            persist_dir: persist_dir.clone(),
 
             overlay_render_queue: Default::default(),
             overlay_current: None,
@@ -69,7 +79,7 @@ impl OverlayManager {
 
             renderer: None,
 
-            policy: OverlayPolicyDefault::new(),
+            policy: OverlayPolicyDefault::new(persist_dir, bt_name, bt_control_tx),
             lazy_screen: None,
         }
     }
@@ -108,6 +118,14 @@ impl OverlayManager {
 
     pub fn on_hid_interact(&mut self) -> bool {
         self.policy.on_hid_interact()
+    }
+
+    pub fn on_hid_report(&mut self, report: &CommandHidSendReport) -> bool {
+        self.policy.on_hid_report(report)
+    }
+
+    pub fn set_hid_devices(&mut self, devices: &[HidDevice]) {
+        self.policy.set_hid_devices(devices);
     }
 
     fn clear_render_queue(&mut self) {
@@ -330,4 +348,10 @@ pub trait OverlayPolicy: EventReconciler<Error = ()> + EventSleeper {
     fn overlay(&mut self) -> Option<UiState>;
 
     fn on_hid_interact(&mut self) -> bool;
+
+    fn on_hid_report(&mut self, _report: &CommandHidSendReport) -> bool {
+        self.on_hid_interact()
+    }
+
+    fn set_hid_devices(&mut self, _devices: &[HidDevice]) {}
 }

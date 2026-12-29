@@ -1,4 +1,5 @@
 use catplay_bt::BluezManager;
+use catplay_carplay_rx_gadget::WirelessControlCmd;
 use catplay_carplay::{
     carplay_rx::AirPlayReceiverHandleRef,
     carplay_tx::{AirPlayTransmitter, AirPlayTransmitterProxyRef, AirPlayTransmitterSessionError, TeardownGuard},
@@ -86,6 +87,8 @@ impl CarManager {
         car: TeardownGuard<AirPlayTransmitterProxyRef>,
         proxy_rx: mpsc::UnboundedReceiver<TxAdapterOp>,
         persist_dir: Option<PathBuf>,
+        bt_name: String,
+        bt_control_tx: Option<mpsc::UnboundedSender<WirelessControlCmd>>,
     ) -> RtspResult<Self> {
         let info = car.info_cached();
         let car_media_clock = car.media_clock();
@@ -97,7 +100,8 @@ impl CarManager {
             screen.max_fps.unwrap_or(30),
             screen.dpi(),
         );
-        let overlay = OverlayManager::new(width, height, fps, dpi, persist_dir);
+        let mut overlay = OverlayManager::new(width, height, fps, dpi, persist_dir, bt_name, bt_control_tx);
+        overlay.set_hid_devices(&info.hid_devices);
 
         Ok(Self {
             car_media_clock,
@@ -694,9 +698,8 @@ impl CarManager {
                 self.overlay.force_keyframe();
                 cmd.respond_ok();
             }
-            Command::HidSendReport(_) => {
-                self.overlay.on_hid_interact();
-                // Generic UI interaction/clicked any button
+            Command::HidSendReport(hid) => {
+                self.overlay.on_hid_report(hid);
                 cmd.respond_ok();
             }
             Command::SetNightMode(v) => {

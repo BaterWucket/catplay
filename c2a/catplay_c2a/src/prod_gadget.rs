@@ -8,7 +8,7 @@ use catplay_carplay::{
     carplay_rx::sink::AirPlayServerShared,
     carplay_tx::{AirPlayTransmitterImpl, AirPlayTransmitterSessionError, TeardownGuard},
 };
-use catplay_carplay_rx_gadget::{CarPlayWirelessGadget, CarPlayWirelessGadgetError, CarPlayWirelessGadgetState};
+use catplay_carplay_rx_gadget::{CarPlayWirelessGadget, CarPlayWirelessGadgetError, CarPlayWirelessGadgetState, WirelessControlCmd};
 use catplay_carplay_tx_gadget::client::{CarPlayUsbClientGadget, CarPlayUsbClientGadgetError, CarPlayUsbClientGadgetStatus};
 use catplay_hap::HomekitStorageRef;
 use catplay_iap2_usb::GadgetError;
@@ -47,6 +47,7 @@ pub struct ProdGadget {
     cfg: ProdGadgetConfig,
 
     rx: Option<Reconciler<CarPlayWirelessGadget<CarPlayRxSession>>>,
+    bt_control_tx: Option<mpsc::UnboundedSender<WirelessControlCmd>>,
     // rx_usb: Option<Reconciler<CarPlayUsbGadget<CarPlayRxSession>>>,
     tx: Option<Reconciler<CarPlayUsbClientGadget>>,
     pending_transmitter: Arc<TokioMutex<Option<TeardownGuard<AirPlayTransmitterImpl>>>>,
@@ -108,6 +109,7 @@ impl ProdGadget {
                 cfg,
                 // rx_usb: None,
                 rx: None,
+                bt_control_tx: None,
                 tx: None,
                 pending_transmitter: Default::default(),
                 last_tx: Default::default(),
@@ -205,7 +207,8 @@ impl Reconcilable for ProdGadget {
         let shared = AirPlayServerShared::new();
 
         if self.rx.is_none() {
-            self.rx.replace(CarPlayWirelessGadget::new(
+            let (bt_tx, bt_rx) = mpsc::unbounded();
+            let mut rx_reconciler = CarPlayWirelessGadget::new(
                 self.cfg.homekit_rx.clone(),
                 self.cfg.mfi.clone(),
                 shared.clone(),
@@ -229,7 +232,10 @@ impl Reconcilable for ProdGadget {
                         CarPlayRxSession::new(sess)
                     }
                 },
-            ));
+            );
+            rx_reconciler.child_mut().set_control_rx(bt_rx);
+            self.bt_control_tx.replace(bt_tx);
+            self.rx.replace(rx_reconciler);
         }
 
         if self.tx.is_none() {
@@ -261,7 +267,13 @@ impl Reconcilable for ProdGadget {
             let proxy_chan = mpsc::unbounded();
             let car_state = ProdGadgetSession { proxy_tx: proxy_chan.0 };
 
-            let transmitter2 = CarManager::new(transmitter, proxy_chan.1, self.cfg.persist_dir.clone());
+            let transmitter2 = CarManager::new(
+                transmitter,
+                proxy_chan.1,
+                self.cfg.persist_dir.clone(),
+                self.cfg.bt_name.clone(),
+                self.bt_control_tx.clone(),
+            );
             transmitter2.await.expect("TODO").background();
             self.last_tx.lock().unwrap().replace(car_state);
         }

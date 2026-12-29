@@ -1,0 +1,11 @@
+[package]
+name = "catplay_picker"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+catplay_fb = { path = "../catplay_fb" }
+
+[dev-dependencies]
+catplay_fb = { path = "../catplay_fb", features = ["export"] }
+catplay_hid = { path = "../../carplay/catplay_hid" }

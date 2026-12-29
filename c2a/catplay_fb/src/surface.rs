@@ -180,6 +180,92 @@ impl Surface {
     pub fn take_dirty(&mut self) -> DirtyRect {
         mem::take(&mut self.dirty)
     }
+
+    /// Fill an anti-aliased rounded rectangle with an optional inner border.
+    /// Colors are `0xRRGGBBAA` (matching `SetBackground` and PNG byte order).
+    pub fn fill_rounded_rect(
+        &mut self,
+        rect: DirtyRect,
+        radius_px: f32,
+        rgba: u32,
+        border_rgba: Option<u32>,
+        border_px: f32,
+    ) {
+        if rect.w == 0 || rect.h == 0 || self.width <= 0 || self.height <= 0 {
+            return;
+        }
+        let max_r = (rect.w.min(rect.h) as f32) * 0.5;
+        let r = radius_px.clamp(0.0, max_r);
+        let bw = if border_rgba.is_some() {
+            border_px.clamp(0.0, max_r)
+        } else {
+            0.0
+        };
+
+        let x0 = rect.x as i32;
+        let y0 = rect.y as i32;
+        let x1 = (x0 + rect.w as i32).min(self.width);
+        let y1 = (y0 + rect.h as i32).min(self.height);
+        let sx = x0.max(0);
+        let sy = y0.max(0);
+        if sx >= x1 || sy >= y1 {
+            return;
+        }
+
+        let half_w = rect.w as f32 * 0.5;
+        let half_h = rect.h as f32 * 0.5;
+        let cx = x0 as f32 + half_w;
+        let cy = y0 as f32 + half_h;
+
+        let fill_bytes = rgba.to_be_bytes(); // [R, G, B, A]
+        let border_bytes = border_rgba.map(u32::to_be_bytes);
+        let stride = self.stride;
+        let pixels = self.backing.pixels_mut();
+
+        for py in sy..y1 {
+            let dy = ((py as f32 + 0.5) - cy).abs() - (half_h - r);
+            let row_off = py as usize * stride;
+            for px in sx..x1 {
+                let dx = ((px as f32 + 0.5) - cx).abs() - (half_w - r);
+                let dist = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - r;
+                // 1px anti-aliased edge coverage
+                let outer_cov = (0.5 - dist).clamp(0.0, 1.0);
+                if outer_cov <= 0.0 {
+                    continue;
+                }
+
+                let dst_bytes = pixels[row_off + px as usize].to_le_bytes();
+                let mut out = dst_bytes;
+                if fill_bytes[3] > 0 {
+                    let fa = (fill_bytes[3] as f32 * outer_cov) / 255.0;
+                    out = blend_rgba_bytes(out, [fill_bytes[0], fill_bytes[1], fill_bytes[2], 255], fa);
+                }
+                if let Some(bb) = border_bytes
+                    && bw > 0.0
+                    && bb[3] > 0
+                {
+                    // Inside the border band: distance from outer edge in [-bw, 0]
+                    let inner_cov = (dist + bw + 0.5).clamp(0.0, 1.0);
+                    let edge_cov = outer_cov * inner_cov;
+                    if edge_cov > 0.0 {
+                        let ba = (bb[3] as f32 * edge_cov) / 255.0;
+                        out = blend_rgba_bytes(out, [bb[0], bb[1], bb[2], 255], ba);
+                    }
+                }
+                pixels[row_off + px as usize] = u32::from_le_bytes(out);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn blend_rgba_bytes(dst: [u8; 4], src: [u8; 4], sa: f32) -> [u8; 4] {
+    let inv = 1.0 - sa;
+    let r = (src[0] as f32 * sa + dst[0] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+    let g = (src[1] as f32 * sa + dst[1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+    let b = (src[2] as f32 * sa + dst[2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+    let a = (sa * 255.0 + dst[3] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+    [r, g, b, a]
 }
 
 impl SurfaceSource for Surface {

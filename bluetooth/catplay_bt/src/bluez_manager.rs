@@ -22,6 +22,12 @@ use crate::{
 
 pub type BluezValue = dbus::arg::Variant<Box<dyn RefArg + 'static>>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairedBluetoothDevice {
+    pub mac: MacAddr6,
+    pub name: String,
+}
+
 struct DbusConnection {
     conn: Arc<SyncConnection>,
     resource_task: AbortOnDropHandle<()>,
@@ -447,5 +453,55 @@ impl BluezManager {
         disconnect?;
 
         Ok(())
+    }
+
+    pub async fn list_paired_devices(&self, adapter: &str) -> BluezResult<Vec<PairedBluetoothDevice>> {
+        type ManagedObjects = HashMap<dbus::Path<'static>, HashMap<String, HashMap<String, BluezValue>>>;
+
+        let conn = Self::open_client_connection().await?;
+        let proxy = Proxy::new("org.bluez", "/", Duration::from_secs(5), conn.conn.clone());
+
+        let (objects,): (ManagedObjects,) = proxy
+            .method_call("org.freedesktop.DBus.ObjectManager", "GetManagedObjects", ())
+            .await?;
+
+        let prefix = format!("/org/bluez/{adapter}/dev_");
+        let mut out = Vec::new();
+        for (path, ifaces) in objects {
+            let path_str = path.to_string();
+            if !path_str.starts_with(&prefix) {
+                continue;
+            }
+            let Some(dev) = ifaces.get("org.bluez.Device1") else {
+                continue;
+            };
+            let paired = dev
+                .get("Paired")
+                .and_then(|v| v.0.as_u64())
+                .is_some_and(|b| b != 0);
+            if !paired {
+                continue;
+            }
+            let Some(mac_str) = dev
+                .get("Address")
+                .and_then(|v| v.0.as_str())
+                .map(|s| s.to_string())
+            else {
+                continue;
+            };
+            let Ok(mac) = mac_str.parse::<MacAddr6>() else {
+                continue;
+            };
+            let name = dev
+                .get("Alias")
+                .and_then(|v| v.0.as_str())
+                .or_else(|| dev.get("Name").and_then(|v| v.0.as_str()))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("iPhone")
+                .to_string();
+            out.push(PairedBluetoothDevice { mac, name });
+        }
+        out.sort_by_key(|d| d.mac.to_string());
+        Ok(out)
     }
 }

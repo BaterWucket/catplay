@@ -13,12 +13,20 @@ use catplay_iap2_bt::{BluetoothError, BluetoothManager};
 use catplay_iap2_usb::{GadgetError, NcmHelper};
 use catplay_mfi::MfiDeficeRef;
 use catplay_util::{
-    AbortOnDropHandle, ArcBox, AsyncShutdown, EventSleeper, Reconcilable, Reconciler, deadline_after, event_select, sleep, spawn,
+    AbortOnDropHandle, ArcBox, AsyncShutdown, EventSleeper, Reconcilable, Reconciler, deadline_after, event_select, mpsc, sleep, spawn,
 };
 use log::{debug, error, info, trace, warn};
 use macaddr::MacAddr6;
 
 use crate::{CarPlayServerSession, CarPlaySessionIdentity};
+
+/// Control messages sent by the UI phone picker to drive Bluetooth reconnects.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WirelessControlCmd {
+    Connect(MacAddr6),
+    CancelConnect,
+    EnterPairingMode,
+}
 
 /// CarPlay HeadUnit (Wireless)
 pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
@@ -53,6 +61,11 @@ pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
     // BT "last-connect" cache file
     bt_last_connect_cache_file: Option<String>,
     bt_last_connect_cache_loaded: bool,
+
+    // Optional picker control channel. When attached, startup waits for an
+    // explicit `Connect(mac)` instead of auto-paging `last_bt_peer`.
+    control_rx: Option<mpsc::UnboundedReceiver<WirelessControlCmd>>,
+    user_paused_paging: bool,
 
     burst_wakeups: bool,
 }
@@ -97,6 +110,8 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
                 last_mac: None,
                 bt_last_connect_cache_file: bt_last_connect_cache_file.map(|p| p.into()),
                 bt_last_connect_cache_loaded: false,
+                control_rx: None,
+                user_paused_paging: false,
                 burst_wakeups: false,
             },
             Ok(LocalState::Initial),
@@ -228,6 +243,20 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
     pub fn set_invites_blocked(&mut self, blocked: bool) {
         self.invites_blocked = blocked;
     }
+
+    pub fn set_control_rx(&mut self, rx: mpsc::UnboundedReceiver<WirelessControlCmd>) {
+        self.control_rx.replace(rx);
+    }
+
+    fn drain_control_cmds(&mut self) -> Option<WirelessControlCmd> {
+        let mut latest = None;
+        if let Some(rx) = self.control_rx.as_mut() {
+            while let Some(cmd) = rx.take() {
+                latest = Some(cmd);
+            }
+        }
+        latest
+    }
 }
 
 impl<T: AirPlayReceiverSink> AsyncShutdown for CarPlayWirelessGadget<T> {
@@ -241,14 +270,17 @@ impl<T: AirPlayReceiverSink> AsyncShutdown for CarPlayWirelessGadget<T> {
 
 impl<T: AirPlayReceiverSink> EventSleeper for CarPlayWirelessGadget<T> {
     async fn sleep(&mut self) -> Option<catplay_util::EventToken> {
-        event_select!(deadline_after(if self.burst_wakeups {
-            Duration::from_millis(50)
-        } else {
-            // AirPlay does not provide a callback when a session is released,
-            // so we periodically check find_active_session(). This fallback
-            // exists primarily to detect that session release.
-            Duration::from_millis(500)
-        }))
+        event_select!(
+            self.control_rx,
+            deadline_after(if self.burst_wakeups {
+                Duration::from_millis(50)
+            } else {
+                // AirPlay does not provide a callback when a session is released,
+                // so we periodically check find_active_session(). This fallback
+                // exists primarily to detect that session release.
+                Duration::from_millis(500)
+            })
+        )
     }
 }
 
@@ -292,6 +324,41 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
 
         self.load_bt_last_connect();
         self.sync_bt_last_connect();
+
+        if let Some(cmd) = self.drain_control_cmds() {
+            match cmd {
+                WirelessControlCmd::Connect(peer_mac) => {
+                    info!("Picker requested connect to {peer_mac}");
+                    self.user_paused_paging = false;
+                    self.last_bt_peer_task.take();
+                    self.last_bt_peer.replace(peer_mac);
+                    if let Some(file) = self.bt_last_connect_cache_file.as_ref() {
+                        let _ = fs::write(file, format!("{peer_mac}\n"));
+                    }
+                    if let Some(mac) = self.last_mac
+                        && self.server.is_some()
+                    {
+                        return LocalState::StartingLastConnect {
+                            hci: self.hci.clone(),
+                            mac,
+                            peer_mac,
+                        }
+                        .into();
+                    }
+                }
+                WirelessControlCmd::CancelConnect | WirelessControlCmd::EnterPairingMode => {
+                    info!("Picker paused auto-paging ({cmd:?})");
+                    self.user_paused_paging = true;
+                    self.last_bt_peer_task.take();
+                    if matches!(_status, LocalState::StartingLastConnect { .. }) {
+                        return match self.invites_blocked {
+                            true => LocalState::Passive.into(),
+                            false => LocalState::Inviting.into(),
+                        };
+                    }
+                }
+            }
+        }
 
         // Healthcheck - AirPlay server
         if let Some(_server) = self.server.as_ref() {
@@ -448,7 +515,10 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                     .map_err(|err| LocalError::Bonjour(err.into()))?;
                 self.server.replace(server);
 
-                if let Some(last_bt_peer) = self.last_bt_peer {
+                // When the phone picker owns reconnects, wait for its Connect(mac) command.
+                if self.control_rx.is_none()
+                    && let Some(last_bt_peer) = self.last_bt_peer
+                {
                     return LocalState::StartingLastConnect {
                         hci: self.hci.clone(),
                         mac: *mac,
@@ -544,6 +614,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                 // link when the session started, so nothing brings it back unless we page it again.
                 if _status == &LocalState::Receiving
                     && self.find_active_session().is_none()
+                    && !self.user_paused_paging
                     && let Some(mac) = self.last_mac
                     && let Some(peer_mac) = self.get_bt_last_connect().or(self.last_bt_peer)
                 {

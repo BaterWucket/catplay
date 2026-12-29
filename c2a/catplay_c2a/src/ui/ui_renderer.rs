@@ -252,6 +252,7 @@ fn test_render() {
         .update(UiState::Connecting {
             device: "Test".into(),
             ticks: 2,
+            can_switch: true,
         })
         .unwrap();
     renderer.export_img_to_disk("test.png".into()).unwrap();
@@ -268,6 +269,7 @@ fn test_rendered_frame_can_be_serialized_by_transmitter() {
             UiState::Connecting {
                 device: "Test".into(),
                 ticks: 0,
+                can_switch: true,
             },
             Duration::ZERO,
             false,

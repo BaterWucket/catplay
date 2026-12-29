@@ -34,6 +34,9 @@ fn set_thread_name(name: &str) {
     let cstr = CString::new(bytes).unwrap();
 
     unsafe {
+        #[cfg(target_os = "macos")]
+        let rc = libc::pthread_setname_np(cstr.as_ptr());
+        #[cfg(not(target_os = "macos"))]
         let rc = libc::pthread_setname_np(libc::pthread_self(), cstr.as_ptr());
 
         if rc != 0 {
@@ -94,9 +97,12 @@ impl<T: Send + 'static> LowPriorityWorker<T> {
         cv: Arc<Condvar>,
         shutdown: Arc<AtomicBool>,
     ) {
-        let tid = unsafe { libc::syscall(libc::SYS_gettid) } as libc::id_t;
-        unsafe {
-            libc::setpriority(libc::PRIO_PROCESS, tid, 19);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) } as libc::id_t;
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS, tid, 19);
+            }
         }
 
         set_thread_name(name);
